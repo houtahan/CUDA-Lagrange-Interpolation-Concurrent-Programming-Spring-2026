@@ -12,13 +12,18 @@ $$
 f(x)=\sin(x), \qquad x\in[0,\pi].
 $$
 
-For \(n\) equally spaced interpolation nodes \((x_i,y_i)\), the Lagrange interpolating polynomial is
+For \(n\) equally spaced interpolation nodes
+\((x_i,y_i)\), the Lagrange interpolating polynomial is
 
 $$
-P_{n-1}(x)=\sum_{i=0}^{n-1} y_i\,\ell_i(x),
-\qquad
+P_{n-1}(x)=\sum_{i=0}^{n-1}y_i\,\ell_i(x),
+$$
+
+where the Lagrange basis functions are
+
+$$
 \ell_i(x)=
-\prod_{\substack{0\leq k<n\\k\ne i}}
+\prod_{k=0,\,k\ne i}^{n-1}
 \frac{x-x_k}{x_i-x_k}.
 $$
 
