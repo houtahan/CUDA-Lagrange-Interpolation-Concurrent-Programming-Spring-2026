@@ -1,0 +1,742 @@
+
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[a4paper,margin=0.85in,headheight=15pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage{titlesec}
+
+\definecolor{navy}{HTML}{17365D}
+\definecolor{teal}{HTML}{167D9A}
+\definecolor{lightblue}{HTML}{EAF1F8}
+\definecolor{darkgray}{HTML}{333333}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=navy,
+    citecolor=navy,
+    urlcolor=teal,
+    pdftitle={Parallel Lagrange Interpolation on an NVIDIA GPU},
+    pdfsubject={CPU and CUDA performance, accuracy, and numerical stability}
+}
+
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\setlist[itemize]{leftmargin=1.5em,itemsep=0.2em,topsep=0.25em}
+\setlist[enumerate]{leftmargin=1.7em,itemsep=0.2em,topsep=0.25em}
+\captionsetup{font=small,labelfont=bf}
+\sisetup{detect-all}
+
+\titleformat{\section}{\Large\bfseries\color{navy}}{\thesection}{0.65em}{}
+\titleformat{\subsection}{\large\bfseries\color{teal}}{\thesubsection}{0.65em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{darkgray}}{\thesubsubsection}{0.65em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small Parallel Lagrange Interpolation}
+\rhead{\small CPU--GPU Study}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Emax}{E_{\mathrm{max}}}
+\newcommand{\Eavg}{E_{\mathrm{avg}}}
+\newcommand{\Speedup}{S_{\mathrm{e2e}}}
+
+\begin{document}
+
+% ----------------------------------------------------------------------
+% Title page
+% ----------------------------------------------------------------------
+\begin{titlepage}
+    \centering
+    \vspace*{1.25cm}
+    {\Large\color{teal}\textbf{CONCURRENT PROGRAMMING COURSE PROJECT}\par}
+    \vspace{1.0cm}
+    {\Huge\bfseries\color{navy} Parallel Lagrange Interpolation\\[0.25em]
+    on an NVIDIA GPU\par}
+    \vspace{0.6cm}
+    {\Large CPU Baseline, CUDA Acceleration,\\
+    Performance Analysis, and Numerical Stability\par}
+    \vspace{1.2cm}
+    \rule{0.82\textwidth}{1.2pt}
+    \vspace{0.7cm}
+    \begin{minipage}{0.82\textwidth}
+        \centering
+        \large
+        This report presents a serial CPU implementation and a data-parallel
+        CUDA implementation of the direct-product Lagrange interpolation
+        formula for approximating \(f(x)=\sin(x)\) on \([0,\pi]\).
+    \end{minipage}
+    \vspace{0.7cm}
+    \rule{0.82\textwidth}{1.2pt}
+    \vfill
+    \begin{tabular}{rl}
+        \textbf{Implementation:} & Python with Numba CUDA JIT \\
+        \textbf{GPU platform:} & NVIDIA Tesla T4 \\
+        \textbf{Experiment environment:} & Google Colab \\
+        \textbf{Report version:} & Updated with seven-run benchmark results \\
+    \end{tabular}
+    \vfill
+    {\large December 2026\par}
+\end{titlepage}
+
+\pagenumbering{roman}
+\begin{abstract}
+This project implements and evaluates Lagrange polynomial interpolation on a
+serial CPU and an NVIDIA GPU. The target function is \(f(x)=\sin(x)\) over
+\([0,\pi]\). Equally spaced interpolation nodes are generated for
+\(n\in\{8,16,32,64\}\), and the interpolating polynomial is evaluated at
+\(m\in\{10^4,10^5,10^6\}\) query points. The CPU implementation uses Numba's
+compiled serial execution, while the GPU implementation uses a Numba CUDA
+kernel in which one CUDA thread evaluates the polynomial at one query point.
+
+The experiments use seven measured repetitions per configuration and eight
+workload-specific GPU warm-up executions. GPU kernel time is measured with
+CUDA events, while end-to-end GPU time includes device allocation, host-to-device
+transfers, kernel execution, synchronization, and output retrieval. The results
+show that GPU acceleration depends strongly on workload size: for the smallest
+case (\(n=8,m=10^4\)), end-to-end GPU execution is slower than the CPU baseline,
+whereas larger workloads benefit substantially from parallel execution.
+
+The numerical study also reveals a major limitation of direct-product Lagrange
+evaluation with equally spaced nodes. Accuracy improves from \(n=8\) to
+\(n=16\), remains very high at \(n=32\), and deteriorates severely at \(n=64\).
+A separate 100-decimal-digit barycentric reference calculation helps distinguish
+the approximation error of the interpolating polynomial from additional
+floating-point error introduced by direct-product evaluation. The report also
+examines CUDA block sizes of 64, 128, 256, and 512 threads. Their measured
+kernel and end-to-end times are very close, so the experiment does not establish
+a statistically meaningful block-size winner.
+\end{abstract}
+
+\textbf{Keywords:} Lagrange interpolation, CUDA, Numba, GPU computing,
+parallel programming, speedup, floating-point stability.
+
+\clearpage
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+
+% ----------------------------------------------------------------------
+\section{Introduction}
+% ----------------------------------------------------------------------
+Interpolation is used when a function is known only at a finite set of
+points and values are required at additional locations. Lagrange interpolation
+constructs a polynomial that passes through every supplied data point. The
+polynomial can then be evaluated at a collection of query points.
+
+The computational objective of this project is to compare two implementations
+of the same interpolation calculation:
+\begin{itemize}
+    \item a serial CPU implementation, used as the baseline; and
+    \item a CUDA implementation that distributes independent query-point
+    evaluations across GPU threads.
+\end{itemize}
+
+The target function is \(f(x)=\sin(x)\) on the interval \([0,\pi]\). The
+number of known interpolation points and query points is varied to study
+accuracy, execution time, speedup, memory-transfer overhead, and CUDA block
+configuration.
+
+The project has two complementary goals. The first is performance-oriented:
+to understand when the GPU's parallel execution can compensate for allocation,
+transfer, launch, and synchronization overhead. The second is numerical:
+to investigate whether increasing the number of equally spaced interpolation
+nodes always improves the computed approximation. The results show that these
+goals cannot be considered independently, because the direct-product formula
+becomes numerically unstable at the largest tested node count.
+
+% ----------------------------------------------------------------------
+\section{Problem Definition and Mathematical Formulation}
+% ----------------------------------------------------------------------
+The function to be approximated is
+\begin{equation}
+    f(x)=\sin(x), \qquad x\in[0,\pi].
+\end{equation}
+
+For a selected number of known points \(n\), the nodes are uniformly
+distributed over the interval:
+\begin{equation}
+    x_i = a+ih,\qquad i=0,1,\ldots,n-1,
+\end{equation}
+where
+\begin{equation}
+    a=0,\qquad b=\pi,\qquad h=\frac{b-a}{n-1}.
+\end{equation}
+The corresponding function values are \(y_i=f(x_i)=\sin(x_i)\).
+
+The Lagrange basis polynomial associated with node \(x_i\) is
+\begin{equation}
+    \ell_i(x)=
+    \prod_{\substack{k=0\\k\ne i}}^{n-1}
+    \frac{x-x_k}{x_i-x_k}.
+\end{equation}
+The interpolation polynomial of degree at most \(n-1\) is
+\begin{equation}
+    P_{n-1}(x)=\sum_{i=0}^{n-1}y_i\ell_i(x).
+    \label{eq:lagrange}
+\end{equation}
+For each query point \(q_j\), the required value is \(P_{n-1}(q_j)\).
+
+The implementation precomputes the inverse denominator
+\begin{equation}
+    w_i =
+    \left(
+    \prod_{\substack{k=0\\k\ne i}}^{n-1}(x_i-x_k)
+    \right)^{-1},
+\end{equation}
+because it depends only on the interpolation nodes. For a query \(q\), the
+direct-product evaluation is therefore
+\begin{equation}
+    P_{n-1}(q)=
+    \sum_{i=0}^{n-1}
+    y_i w_i
+    \prod_{\substack{k=0\\k\ne i}}^{n-1}(q-x_k).
+    \label{eq:direct}
+\end{equation}
+
+Each query requires nested loops over \(i\) and \(k\), so the direct
+evaluation performs \(O(n^2)\) arithmetic work per query and
+\(O(mn^2)\) work for \(m\) query points. The denominator precomputation
+requires \(O(n^2)\) work and is performed before the timed interpolation
+loops.
+
+The tested parameters are
+\begin{equation}
+    n\in\{8,16,32,64\},\qquad
+    m\in\{10^4,10^5,10^6\}.
+\end{equation}
+Both the interpolation nodes and the query points are generated with
+uniform spacing over \([0,\pi]\).
+
+% ----------------------------------------------------------------------
+\section{Implementation}
+% ----------------------------------------------------------------------
+\subsection{Serial CPU implementation}
+The CPU implementation evaluates the query points sequentially. For each
+query \(q_j\), it initializes an accumulator, computes each Lagrange basis
+contribution using Equation~\eqref{eq:direct}, and stores the final value in
+the output array.
+
+The function is compiled using Numba's \code{@njit} decorator. The
+implementation is serial: it does not use CPU multiprocessing, threading,
+or a parallel Numba loop. A preliminary warm-up is executed before timing so
+that one-time JIT compilation is not included in the measured CPU execution
+time.
+
+\subsection{CUDA implementation and thread mapping}
+The GPU implementation uses a Numba CUDA kernel. The independent nature of
+the query-point calculations allows a direct data-parallel mapping: one CUDA
+thread computes the complete interpolation value for one query point.
+
+The global thread index is
+\begin{equation}
+    j=\texttt{blockIdx.x}\cdot\texttt{blockDim.x}
+      +\texttt{threadIdx.x}.
+\end{equation}
+If \(j<m\), the thread reads \(q_j\), evaluates Equation~\eqref{eq:direct},
+and writes the result to \(\texttt{output}[j]\). Threads with \(j\ge m\)
+return without accessing the arrays. The number of blocks is calculated as
+\begin{equation}
+    G=\left\lceil\frac{m}{B}\right\rceil
+     =\left\lfloor\frac{m+B-1}{B}\right\rfloor,
+\end{equation}
+where \(B\) is the number of threads per block.
+
+No inter-thread reduction or communication is required. Each thread reads
+the common node data and writes to a unique output element. The internal
+loops over the interpolation nodes remain sequential within each thread.
+
+\subsection{GPU memory management}
+The node coordinates, function values, inverse denominators, and query
+points are copied from host memory to device memory. The output array is
+allocated on the device and filled by the kernel. After kernel execution,
+the output is copied back to host memory for error analysis.
+
+The benchmark records the following GPU stages separately:
+\begin{enumerate}
+    \item device-array allocation;
+    \item host-to-device transfer;
+    \item CUDA kernel execution;
+    \item device-to-host output transfer.
+\end{enumerate}
+The end-to-end GPU measurement spans the complete measured GPU operation,
+including allocation, transfers, kernel launch, synchronization, and output
+retrieval. The individual stage medians need not sum exactly to the
+end-to-end median because each metric is summarized independently and the
+total is measured as a separate wall-clock interval.
+
+% ----------------------------------------------------------------------
+\section{Experimental Methodology}
+% ----------------------------------------------------------------------
+\subsection{Hardware and software environment}
+The experiment was executed in Google Colab using the environment recorded
+by the notebook. The detected configuration is summarized in
+Table~\ref{tab:environment}.
+
+\begin{table}[H]
+\centering
+\caption{Recorded experimental environment.}
+\label{tab:environment}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Component} & \textbf{Recorded value} \\
+\midrule
+GPU & NVIDIA Tesla T4 \\
+GPU compute capability & 7.5 \\
+GPU multiprocessors & 40 \\
+GPU memory & 15,360 MiB \\
+CPU & Intel Xeon CPU @ 2.00 GHz \\
+Logical CPUs reported & 2 \\
+Operating system & Linux 6.6.159+, x86\_64 \\
+Python & 3.13.16 \\
+Numba & 0.64.0 \\
+NumPy & 2.4.6 \\
+pandas & 2.2.3 \\
+NVIDIA driver & 580.82.07 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Benchmark procedure}
+The main CPU--GPU comparison uses a block size of 256 threads. For every
+\((n,m)\) pair, the CPU and GPU implementations are measured seven times.
+The reported execution times are medians. Standard deviations and
+interquartile ranges (IQRs) are also retained in the CSV outputs to expose
+measurement variability.
+
+Before the measured GPU repetitions, the exact workload and block size are
+executed eight times as workload-specific warm-up runs. These runs are
+excluded from the reported measurements. The CPU and CUDA implementations
+also receive preliminary warm-up executions to trigger compilation.
+
+The block-size experiment fixes \(n=32\) and \(m=10^6\), and tests
+\(B\in\{64,128,256,512\}\). Each block-size configuration has eight
+workload-specific warm-up executions followed by seven measured repetitions.
+
+\subsection{Accuracy and performance metrics}
+The maximum and average interpolation errors are
+\begin{align}
+    E_{\max} &=
+    \max_{0\le j<m}
+    \left|P_{n-1}(q_j)-\sin(q_j)\right|,\\
+    E_{\mathrm{avg}} &=
+    \frac{1}{m}\sum_{j=0}^{m-1}
+    \left|P_{n-1}(q_j)-\sin(q_j)\right|.
+\end{align}
+The maximum CPU--GPU difference is
+\begin{equation}
+    E_{\mathrm{CPU-GPU}}=
+    \max_{0\le j<m}
+    \left|P_{\mathrm{CPU}}(q_j)-P_{\mathrm{GPU}}(q_j)\right|.
+\end{equation}
+
+Two speedup measures are reported:
+\begin{align}
+    S_{\mathrm{kernel}} &=
+    \frac{T_{\mathrm{CPU}}}{T_{\mathrm{GPU,kernel}}},\\
+    S_{\mathrm{end-to-end}} &=
+    \frac{T_{\mathrm{CPU}}}{T_{\mathrm{GPU,total}}}.
+\end{align}
+The end-to-end measure is the more conservative comparison because it
+includes GPU allocation and data movement, rather than considering only
+kernel execution.
+
+The CPU timer surrounds the serial interpolation function. Input generation
+and inverse-denominator precomputation are outside that CPU timer. The GPU
+end-to-end timer includes device allocation and data transfers in addition
+to the kernel. This timing scope is stated explicitly when interpreting
+speedup; it is not a perfectly symmetric measurement of all setup costs.
+
+% ----------------------------------------------------------------------
+\section{Results}
+% ----------------------------------------------------------------------
+\subsection{Interpolation accuracy}
+Table~\ref{tab:errors} reports the error metrics for the largest query set,
+\(m=10^6\). The CPU and GPU implementations produce nearly identical
+results for \(n=8,16,32\). The best maximum error is obtained at \(n=16\).
+At \(n=32\), the error increases slightly but remains small. At \(n=64\),
+both implementations become severely inaccurate under the direct-product
+evaluation formula.
+
+\begin{table}[H]
+\centering
+\caption{Interpolation errors for \(m=10^6\) query points.}
+\label{tab:errors}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}c c c c c c@{}}
+\toprule
+\textbf{\(n\)} &
+\textbf{CPU max error} &
+\textbf{CPU avg. error} &
+\textbf{GPU max error} &
+\textbf{GPU avg. error} &
+\textbf{CPU--GPU max diff.} \\
+\midrule
+8 & $2.44\times 10^{-5}$ & $5.55\times 10^{-6}$ & $2.44\times 10^{-5}$ & $5.55\times 10^{-6}$ & $5\times 10^{-16}$ \\
+16 & $2.07\times 10^{-13}$ & $7.26\times 10^{-15}$ & $1.99\times 10^{-13}$ & $7.26\times 10^{-15}$ & $3.39\times 10^{-14}$ \\
+32 & $4.32\times 10^{-9}$ & $5.34\times 10^{-11}$ & $4.11\times 10^{-9}$ & $5.33\times 10^{-11}$ & $7.7\times 10^{-10}$ \\
+64 & $6.33\times 10^{0}$ & $2.05\times 10^{-2}$ & $6.34\times 10^{0}$ & $2.03\times 10^{-2}$ & $1.13\times 10^{0}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+For \(n=8\), the maximum error is approximately \(2.44\times10^{-5}\).
+Increasing the number of nodes to \(n=16\) reduces it to approximately
+\(2.07\times10^{-13}\) on the CPU. At \(n=32\), the maximum error is around
+\(4.3\times10^{-9}\). The large \(n=64\) errors are not evidence that the
+GPU kernel is incorrectly mapped; they indicate that the direct-product
+evaluation is numerically unstable for this node configuration.
+
+\subsection{CPU--GPU execution time and speedup}
+Table~\ref{tab:timings} presents median CPU execution time, median GPU
+kernel time, median end-to-end GPU time, and both speedup measures. All
+times are in milliseconds. The end-to-end speedup is computed from the
+median CPU time divided by the median end-to-end GPU time.
+
+\begin{table}[H]
+\centering
+\caption{CPU and GPU timing results. Times are medians in milliseconds.}
+\label{tab:timings}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}ccrrrrr@{}}
+\toprule
+\textbf{\(n\)} & \textbf{\(m\)} &
+\textbf{CPU} &
+\textbf{GPU kernel} &
+\textbf{GPU total} &
+\textbf{Kernel speedup} &
+\textbf{End-to-end speedup} \\
+\midrule
+8 & $10^4$ & 0.619 & 0.216 & 1.247 & 2.87$\times$ & 0.50$\times$ \\
+8 & $10^5$ & 5.999 & 0.561 & 2.067 & 10.69$\times$ & 2.90$\times$ \\
+8 & $10^6$ & 63.214 & 3.829 & 8.573 & 16.51$\times$ & 7.37$\times$ \\
+16 & $10^4$ & 1.624 & 0.316 & 1.187 & 5.14$\times$ & 1.37$\times$ \\
+16 & $10^5$ & 18.458 & 1.585 & 2.922 & 11.64$\times$ & 6.32$\times$ \\
+16 & $10^6$ & 186.764 & 7.006 & 11.712 & 26.66$\times$ & 15.95$\times$ \\
+32 & $10^4$ & 7.937 & 0.453 & 1.361 & 17.52$\times$ & 5.83$\times$ \\
+32 & $10^5$ & 85.820 & 2.817 & 4.234 & 30.46$\times$ & 20.27$\times$ \\
+32 & $10^6$ & 880.500 & 19.835 & 24.569 & 44.39$\times$ & 35.84$\times$ \\
+64 & $10^4$ & 38.444 & 0.966 & 1.763 & 39.79$\times$ & 21.81$\times$ \\
+64 & $10^5$ & 403.464 & 11.548 & 12.936 & 34.94$\times$ & 31.19$\times$ \\
+64 & $10^6$ & 4552.060 & 78.126 & 83.165 & 58.27$\times$ & 54.74$\times$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+The smallest workload, \(n=8\) and \(m=10^4\), is the only tested
+configuration in which the end-to-end GPU execution is slower than the CPU
+baseline. Its end-to-end speedup is approximately \(0.50\times\). The
+kernel-only speedup is approximately \(2.87\times\), but this advantage is
+not large enough to offset device allocation and data-transfer overhead.
+
+As the number of query points grows, the fixed GPU overhead is amortized
+over more work. For example, with \(n=32\) and \(m=10^6\), the measured
+end-to-end speedup is approximately \(35.84\times\). For \(n=64\) and
+\(m=10^6\), the measured speedup is approximately \(54.74\times\), but this
+configuration is numerically unstable and must not be interpreted as a
+reliable acceleration of an accurate interpolation result.
+
+Figure~\ref{fig:speedup} visualizes the end-to-end speedup as the number of
+query points increases. The \(n=64\) curve is retained to show the measured
+runtime behavior, but it is explicitly marked as numerically unstable.
+
+Table~\ref{tab:stages} illustrates how the measured GPU time is divided among
+allocation, transfers, and computation for one small and one large workload.
+For the small workload, the kernel is only a small fraction of the total
+time. For the larger workload, kernel execution is the dominant component.
+
+\begin{table}[H]
+\centering
+\caption{Representative GPU stage timings. Values are medians in milliseconds.}
+\label{tab:stages}
+\small
+\begin{tabular}{@{}ccrrrrr@{}}
+\toprule
+\textbf{\(n\)} & \textbf{\(m\)} &
+\textbf{Allocation} & \textbf{H2D} &
+\textbf{Kernel} & \textbf{D2H} & \textbf{Total} \\
+\midrule
+8 & $10^4$ & 0.229 & 0.576 & 0.216 & 0.090 & 1.247 \\
+32 & $10^6$ & 0.444 & 2.132 & 19.835 & 2.029 & 24.569 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.88\linewidth]{figures/speedup_vs_m.png}
+    \caption{End-to-end CUDA speedup versus the number of query points.
+    The \(n=64\) results are numerically unstable.}
+    \label{fig:speedup}
+\end{figure}
+
+\subsection{Effect of CUDA block size}
+The block-size study uses \(n=32\), \(m=10^6\), and four block sizes.
+Table~\ref{tab:block} reports the median kernel and end-to-end times,
+together with their IQRs. The number of blocks is
+\(\lceil m/B\rceil\).
+
+\begin{table}[H]
+\centering
+\caption{Effect of CUDA block size for \(n=32\), \(m=10^6\).
+Values are median time (IQR), in milliseconds.}
+\label{tab:block}
+\small
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+\textbf{Threads/block} &
+\textbf{Grid blocks} &
+\textbf{Kernel ms (IQR)} &
+\textbf{Total GPU ms (IQR)} \\
+\midrule
+64 & 15,625 & 19.878 (0.024) & 24.612 (0.502) \\
+128 & 7,813 & 19.806 (0.012) & 24.464 (0.674) \\
+256 & 3,907 & 19.894 (0.005) & 24.549 (0.262) \\
+512 & 1,954 & 19.796 (0.019) & 24.676 (0.287) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The lowest median kernel time occurs at 512 threads per block
+(\(19.796\) ms), while the lowest median end-to-end time occurs at 128
+threads per block (\(24.464\) ms). The differences are very small:
+the kernel medians span only about \(0.10\) ms, and the end-to-end medians
+span about \(0.21\) ms. Given the observed IQRs, these measurements do not
+establish a statistically meaningful winner. The main CPU--GPU experiments
+therefore retain 256 threads per block as the fixed baseline configuration,
+rather than claiming it is optimal.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.86\linewidth]{figures/block_size_effect.png}
+    \caption{Kernel and end-to-end GPU time for the four tested block sizes.}
+    \label{fig:block}
+\end{figure}
+
+\subsection{Interpolation plots}
+Figure~\ref{fig:interpolation} compares the original function with the
+interpolating polynomial for the four node counts. At \(n=8\), the
+interpolant follows the sine curve closely. At \(n=16\), the approximation
+is visually indistinguishable from the original function at the plotting
+scale. The \(n=32\) curve also closely follows the target function, although
+its measured floating-point error is larger than for \(n=16\).
+
+At \(n=64\), strong endpoint oscillations appear. The interpolated curve
+deviates sharply from \(\sin(x)\) near the ends of the interval. This
+behavior is consistent with the accuracy measurements and motivates the
+separate high-precision stability analysis in Section~\ref{sec:stability}.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[t]{0.485\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figures/interpolation_n_8.png}
+        \caption{\(n=8\)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[t]{0.485\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figures/interpolation_n_16.png}
+        \caption{\(n=16\)}
+    \end{subfigure}
+
+    \vspace{0.5em}
+    \begin{subfigure}[t]{0.485\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figures/interpolation_n_32.png}
+        \caption{\(n=32\)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[t]{0.485\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figures/interpolation_n_64.png}
+        \caption{\(n=64\)}
+    \end{subfigure}
+    \caption{Original function and direct-product Lagrange interpolants for
+    different numbers of equally spaced nodes.}
+    \label{fig:interpolation}
+\end{figure}
+
+\FloatBarrier
+
+% ----------------------------------------------------------------------
+\section{Numerical Stability Analysis}
+\label{sec:stability}
+The direct-product form in Equation~\eqref{eq:direct} evaluates many
+products and then sums contributions that can have different magnitudes
+and signs. For larger \(n\), intermediate products can become very large
+or very small. The final summation may involve cancellation, making the
+computed result sensitive to floating-point rounding \cite{higham}. The sensitivity of polynomial interpolation to node placement and degree is a classical numerical-analysis concern \cite{trefethen}.
+
+To investigate this effect independently of the direct-product evaluation,
+the notebook performs a diagnostic calculation using a 100-decimal-digit
+barycentric reference. The float64 node and function-value inputs are
+promoted exactly to high precision, and the reference polynomial is
+evaluated at 257 query points. This diagnostic is separate from the
+one-million-query performance experiment.
+
+\begin{table}[H]
+\centering
+\caption{High-precision stability diagnostic on 257 query points.
+All values are maximum absolute differences.}
+\label{tab:stability}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}c c c c c@{}}
+\toprule
+\textbf{\(n\)} &
+\textbf{Reference polynomial vs. \(\sin(x)\)} &
+\textbf{CPU direct vs. reference} &
+\textbf{GPU direct vs. reference} &
+\textbf{CPU--GPU difference} \\
+\midrule
+8 & $2.44\times 10^{-5}$ & $7.36\times 10^{-16}$ & $8.33\times 10^{-16}$ & $3.33\times 10^{-16}$ \\
+16 & $8.77\times 10^{-14}$ & $7.1\times 10^{-14}$ & $7.72\times 10^{-14}$ & $2.2\times 10^{-14}$ \\
+32 & $1.4\times 10^{-10}$ & $1.62\times 10^{-9}$ & $1.44\times 10^{-9}$ & $3.46\times 10^{-10}$ \\
+64 & $1.18\times 10^{-1}$ & $1.32\times 10^{0}$ & $1.06\times 10^{0}$ & $2.86\times 10^{-1}$ \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+The high-precision reference shows that the polynomial defined by the
+equally spaced data has a maximum error of approximately \(1.18\times10^{-1}\)
+for \(n=64\) on this 257-point diagnostic grid. The direct-product CPU and
+GPU evaluations differ from that reference by approximately \(1.32\) and
+\(1.06\), respectively. Thus, the instability has two components:
+\begin{enumerate}
+    \item the underlying high-degree interpolant on equally spaced nodes
+    already has a noticeably larger approximation error; and
+    \item direct-product evaluation in finite precision introduces
+    additional numerical error, which is much larger at \(n=64\).
+\end{enumerate}
+
+For \(n=8,16,32\), the direct CPU and GPU evaluations remain close to the
+high-precision reference. The \(n=64\) diagnostic also shows that the
+CPU--GPU difference depends on the query grid: the 257-point diagnostic
+reports a maximum difference of approximately \(2.86\times10^{-1}\), while
+the separate one-million-query benchmark reports approximately \(1.13\).
+These figures should not be conflated because they are measured over
+different query sets.
+
+Figure~\ref{fig:error} summarizes the maximum interpolation errors from
+the one-million-query benchmark. The sharp increase at \(n=64\) is
+consistent with the endpoint behavior visible in Figure~\ref{fig:interpolation}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.86\linewidth]{figures/error_vs_n.png}
+    \caption{Maximum CPU and GPU interpolation errors for \(m=10^6\)
+    query points.}
+    \label{fig:error}
+\end{figure}
+
+% ----------------------------------------------------------------------
+\section{Discussion and Limitations}
+% ----------------------------------------------------------------------
+The experiments demonstrate that the suitability of GPU execution depends
+on both the amount of work and the cost of moving data. For small workloads,
+allocation and transfer overhead can dominate the total time. As \(m\) and
+the work per query increase, the GPU is able to process the independent
+queries concurrently and the end-to-end speedup improves.
+
+The kernel-only speedup is consistently larger than the end-to-end speedup
+because it excludes device allocation and data-transfer costs. For this
+reason, the end-to-end value is the more informative measure when deciding
+whether the complete GPU implementation is faster for a given workload.
+
+The block-size experiment does not show a clear performance winner. Although
+128 threads per block produces the lowest median end-to-end time and 512
+threads per block produces the lowest median kernel time, the differences
+are small relative to the measured variability. A larger or more controlled
+set of repetitions would be needed to make a strong claim about the best
+block size on this GPU.
+
+The benchmark environment is a hosted Colab runtime. It reports two logical
+CPU cores, and the CPU timing variability is substantial for the largest
+workloads. For example, the CPU IQR is approximately \(248\) ms for
+\(n=32,m=10^6\), and approximately \(1708\) ms for \(n=64,m=10^6\).
+The GPU total-time IQR for \(n=16,m=10^6\) is approximately \(6.54\) ms,
+which is also large relative to its median. These variations mean that
+speedups should be interpreted as measurements from this particular
+runtime, not as universal hardware-independent performance guarantees.
+
+The CPU timing covers the interpolation function, whereas the GPU
+end-to-end timing includes device allocation and transfers. This choice
+makes the reported end-to-end speedup conservative for the GPU, but it is
+not a perfectly symmetric accounting of all setup costs. The report
+therefore states the timing scopes explicitly.
+
+Finally, the direct-product formula is not numerically robust for the
+largest tested node count. A future numerical improvement would be to use
+barycentric Lagrange evaluation for the production calculation and/or
+non-equally spaced nodes such as Chebyshev points. Such a change would
+constitute a different numerical implementation and should be evaluated
+separately rather than silently substituted into the current benchmark.
+
+% ----------------------------------------------------------------------
+\section{Conclusion}
+% ----------------------------------------------------------------------
+A serial CPU implementation and a CUDA GPU implementation of Lagrange
+interpolation were developed and evaluated for \(f(x)=\sin(x)\) on
+\([0,\pi]\). The GPU kernel assigns one independent query point to each
+CUDA thread, while the CPU version processes the query points sequentially.
+
+The updated experiments show that end-to-end GPU acceleration is not
+beneficial for every workload. The smallest tested case is slower on the
+GPU because allocation and data-transfer overhead outweigh the computation.
+For larger workloads, the GPU provides substantial measured speedups,
+reaching approximately \(35.84\times\) for \(n=32,m=10^6\).
+
+The numerical results show that \(n=16\) gives the best accuracy among the
+tested node counts, while \(n=64\) is severely affected by numerical
+instability. The high-precision diagnostic confirms that the direct-product
+evaluation itself is unreliable at this node count. The block-size study
+shows only small differences among 64, 128, 256, and 512 threads per block,
+so no single configuration can be declared a statistically established
+winner from these measurements.
+
+Overall, the project demonstrates both the performance opportunities of
+data-parallel GPU execution and the importance of numerical stability when
+evaluating high-degree interpolation polynomials.
+
+% ----------------------------------------------------------------------
+\addcontentsline{toc}{section}{References}
+\begin{thebibliography}{9}
+\bibitem{higham}
+N. J. Higham,
+\textit{Accuracy and Stability of Numerical Algorithms},
+2nd ed., Society for Industrial and Applied Mathematics (SIAM), 2002.
+
+\bibitem{trefethen}
+L. N. Trefethen,
+\textit{Approximation Theory and Approximation Practice},
+Society for Industrial and Applied Mathematics (SIAM), 2013.
+
+\bibitem{numba}
+Numba Developers,
+\textit{Numba CUDA documentation},
+\url{https://numba.readthedocs.io/en/stable/cuda/index.html}.
+\end{thebibliography}
+
+\end{document}

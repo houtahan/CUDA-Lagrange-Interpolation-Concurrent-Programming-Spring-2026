@@ -1,0 +1,38 @@
+{
+  "python_version": "3.13.16",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+  "logical_cpu_count": 2,
+  "numba_version": "0.64.0",
+  "numpy_version": "2.4.6",
+  "pandas_version": "2.2.3",
+  "gpu_name": "Tesla T4",
+  "gpu_compute_capability": "7.5",
+  "gpu_multiprocessors": 40,
+  "gpu_free_memory_bytes": 15527116800,
+  "gpu_total_memory_bytes": 15637086208,
+  "nvidia_smi_gpu_name": "Tesla T4",
+  "gpu_memory_total_nvidia_smi": "15360 MiB",
+  "nvidia_driver_version": "580.82.07",
+  "cpu_repeats": 7,
+  "gpu_repeats": 7,
+  "block_test_repeats": 7,
+  "gpu_workload_warmup_repeats": 8,
+  "n_values": [
+    8,
+    16,
+    32,
+    64
+  ],
+  "m_values": [
+    10000,
+    100000,
+    1000000
+  ],
+  "block_sizes_tested": [
+    64,
+    128,
+    256,
+    512
+  ]
+}
